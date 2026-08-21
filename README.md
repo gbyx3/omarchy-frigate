@@ -3,6 +3,8 @@
 An [Omarchy](https://omarchy.org) bar widget for [Frigate](https://frigate.video)
 cameras: one small icon in the bar, and the pictures in a panel behind it.
 
+![The panel open: backyard live, the other cameras as thumbnails underneath](preview.jpg)
+
 The bar shows a camera glyph and nothing else. It lights up, and the name of
 the camera slides in beside it, while Frigate reports a detection — so a
 camera that sees something is noticeable out of the corner of your eye
