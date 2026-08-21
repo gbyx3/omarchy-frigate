@@ -1,0 +1,11 @@
+*~
+*.swp
+*.swo
+.DS_Store
+__pycache__/
+*.pyc
+
+# Credentials and local Frigate config (never publish)
+*secret*
+*password*
+Frigate.secrets.md

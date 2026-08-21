@@ -1,0 +1,546 @@
+#!/usr/bin/env bash
+# frigate — read Frigate cameras, for the bar widget to call.
+#
+#   frigate list                  # {"ok":true,"cameras":[{"id":..,"name":..}]}
+#   frigate snapshot <id>         # writes a JPEG, prints its path
+#   frigate capture <id> [name]   # files a snapshot in the archive; with a
+#                                 # name it also raises a desktop notification
+#   frigate events [n]            # lists the archive, newest first
+#   frigate stream <id>           # prints the go2rtc RTSP url
+#   frigate live <id>             # opens the live stream in mpv
+#   frigate watch                 # detections as NDJSON, until killed
+#
+#   frigate media-proxy           # SOCKS5 local RTSP+HTTP front (runs until killed)
+#
+# Options, before the command:
+#   --host <host>        Frigate host[:port]     (or ~/.config/frigate/host)
+#   --rtsp-port <port>   go2rtc RTSP port        (default 8554)
+#   --archive-keep <n>   frames kept per camera  (default 60)
+#   --proxy <url>        SOCKS5 or HTTP proxy    (optional; also ALL_PROXY)
+#   --viewer <command>   opens the frame when the notification is clicked
+#                        (default "xdg-open {path}")
+#
+# Auth is a Frigate username/password, turned into a JWT against port 8971.
+# Nothing here talks to the cameras; stills and streams come off Frigate
+# (HTTP /api/<cam>/latest.jpg and go2rtc rtsp://<host>:8554/<cam>).
+#
+# The password is read from FRIGATE_PASSWORD, and failing that from the
+# password file — see `password()` below. The user defaults to admin, or
+# FRIGATE_USER / the sibling `user` file.
+
+set -uo pipefail
+
+umask 077
+
+HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+HOST="${FRIGATE_HOST:-}"
+RTSP_PORT="${FRIGATE_RTSP_PORT:-8554}"
+ARCHIVE_KEEP="${FRIGATE_ARCHIVE_KEEP:-60}"
+PROXY="${FRIGATE_PROXY:-}"
+VIEWER_DEFAULT='xdg-open {path}'
+VIEWER="${FRIGATE_VIEWER-$VIEWER_DEFAULT}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --host)         HOST="${2:-}"; shift 2 ;;
+    --rtsp-port)    RTSP_PORT="${2:-}"; shift 2 ;;
+    --archive-keep) ARCHIVE_KEEP="${2:-}"; shift 2 ;;
+    --proxy)        PROXY="${2:-}"; shift 2 ;;
+    --viewer)       VIEWER="${2:-}"; shift 2 ;;
+    --) shift; break ;;
+    *) break ;;
+  esac
+done
+
+TIMEOUT=8
+SNAPSHOT_TIMEOUT=20
+CACHE_DIR="${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/frigate-omarchy}"
+CACHE_DIR="${CACHE_DIR:-/tmp/frigate-omarchy-$(id -u)}"
+ARCHIVE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/frigate-omarchy/events"
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/frigate"
+PASSWORD_FILE="${FRIGATE_PASSWORD_FILE:-$CONF_DIR/password}"
+USER_FILE="${FRIGATE_USER_FILE:-$CONF_DIR/user}"
+PROXY_FILE="${FRIGATE_PROXY_FILE:-$CONF_DIR/proxy}"
+HOST_FILE="${FRIGATE_HOST_FILE:-$CONF_DIR/host}"
+COOKIE_JAR="$CACHE_DIR/cookies"
+MEDIA_STATE="$CACHE_DIR/media-proxy.json"
+ARCHIVE_DEBOUNCE=15
+NOTIFY_TIMEOUT=8000
+
+read_first_line() {
+  local file="$1" line
+  [[ -r "$file" ]] || return
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ -n "$line" && "$line" != \#* ]] || continue
+    printf '%s' "$line"
+    return
+  done < "$file"
+}
+
+if [[ -z "$HOST" ]]; then
+  HOST="$(read_first_line "$HOST_FILE" || true)"
+fi
+if [[ -z "$PROXY" ]]; then
+  PROXY="$(read_first_line "$PROXY_FILE" || true)"
+fi
+if [[ -z "$PROXY" ]]; then
+  PROXY="${ALL_PROXY:-${all_proxy:-${SOCKS_PROXY:-${socks_proxy:-}}}}"
+fi
+
+# SOCKS_ADDR is host:port for the local SOCKS5 relay. Empty when the proxy
+# is HTTP (curl still uses it; live video then cannot be tunnelled).
+SOCKS_ADDR=""
+PROXY_ARGS=()
+if [[ -n "$PROXY" ]]; then
+  TIMEOUT=20
+  SNAPSHOT_TIMEOUT=30
+  case "$PROXY" in
+    socks5h://*|socks5://*|socks://*|socks4a://*|socks4://*)
+      rest="${PROXY#*://}"
+      rest="${rest%%/*}"
+      SOCKS_ADDR="$rest"
+      PROXY_ARGS+=(--proxy "socks5h://${rest}")
+      ;;
+    http://*|https://*)
+      PROXY_ARGS+=(--proxy "$PROXY")
+      ;;
+    *)
+      SOCKS_ADDR="$PROXY"
+      PROXY_ARGS+=(--proxy "socks5h://${PROXY}")
+      ;;
+  esac
+fi
+
+# An SSH Host alias is not DNS. OpenSSH DynamicForward binds SOCKS on
+# localhost, so a proxy written as that alias:port is 127.0.0.1:port.
+if [[ -n "$SOCKS_ADDR" ]]; then
+  socks_host="${SOCKS_ADDR%:*}"
+  socks_port="${SOCKS_ADDR##*:}"
+  if [[ "$socks_host" != "$SOCKS_ADDR" ]] \
+      && ! python3 -c 'import socket,sys; socket.getaddrinfo(sys.argv[1], None)' "$socks_host" >/dev/null 2>&1; then
+    SOCKS_ADDR="127.0.0.1:${socks_port}"
+  fi
+  PROXY_ARGS=(--proxy "socks5h://${SOCKS_ADDR}")
+fi
+
+fail() {
+  if command -v jq >/dev/null 2>&1; then
+    jq -nc --arg e "$1" '{ok:false,error:$e}'
+  else
+    printf '{"ok":false,"error":"jq missing"}\n'
+  fi
+  exit 1
+}
+
+base_url() {
+  local h="$HOST"
+  if [[ "$h" == http://* || "$h" == https://* ]]; then
+    printf '%s' "${h%/}"
+  else
+    printf 'http://%s' "${h%/}"
+  fi
+}
+
+rtsp_host() {
+  local h="${HOST#http://}"
+  h="${h#https://}"
+  h="${h%%/*}"
+  printf '%s' "${h%%:*}"
+}
+
+CURL_COMMON=(-s --connect-timeout 8 --max-time "$TIMEOUT" "${PROXY_ARGS[@]}")
+[[ "$(base_url)" == https://* ]] && CURL_COMMON+=(-k)
+
+viewer_command() {
+  local quoted
+  printf -v quoted '%q' "$1"
+  if [[ "$VIEWER" == *"{path}"* ]]; then
+    printf '%s' "${VIEWER//\{path\}/$quoted}"
+  else
+    printf '%s %s' "$VIEWER" "$quoted"
+  fi
+}
+
+password() {
+  if [[ -n "${FRIGATE_PASSWORD:-}" ]]; then
+    printf '%s' "$FRIGATE_PASSWORD"
+    return
+  fi
+  [[ -r "$PASSWORD_FILE" ]] || return
+  local line
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ -n "$line" ]] || continue
+    printf '%s' "$line"
+    return
+  done < "$PASSWORD_FILE"
+}
+
+username() {
+  if [[ -n "${FRIGATE_USER:-}" ]]; then
+    printf '%s' "$FRIGATE_USER"
+    return
+  fi
+  if [[ -r "$USER_FILE" ]]; then
+    local line
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line#"${line%%[![:space:]]*}"}"
+      line="${line%"${line##*[![:space:]]}"}"
+      [[ -n "$line" ]] || continue
+      printf '%s' "$line"
+      return
+    done < "$USER_FILE"
+  fi
+  printf 'admin'
+}
+
+# Camera names come off Frigate and are spliced into filenames. Frigate
+# allows letters, digits, underscore and hyphen. Anything else is refused
+# rather than escaped.
+valid_id() {
+  [[ "$1" =~ ^[A-Za-z][A-Za-z0-9_-]{0,63}$ ]]
+}
+
+check_id() {
+  valid_id "${1:-}" || fail "not a camera id"
+}
+
+private_dir() {
+  local dir="$1" owner mode
+  mkdir -p -m 700 -- "$dir" 2>/dev/null
+  [[ -d "$dir" && ! -L "$dir" ]] || return 1
+  owner="$(stat -c '%u' -- "$dir" 2>/dev/null)" || return 1
+  [[ "$owner" == "$(id -u)" ]] || return 1
+  mode="$(stat -c '%a' -- "$dir" 2>/dev/null)"
+  if [[ "$mode" != "700" ]]; then
+    chmod 700 -- "$dir" 2>/dev/null || return 1
+    find "$dir" -maxdepth 1 -type f -exec chmod 600 -- {} + 2>/dev/null
+  fi
+}
+
+PASS="$(password)"
+USER_NAME="$(username)"
+
+login() {
+  private_dir "$CACHE_DIR" || fail "$CACHE_DIR is not a directory of ours"
+  local payload code
+  payload="$(jq -nc --arg u "$USER_NAME" --arg p "$PASS" '{user:$u,password:$p}')" \
+    || fail "jq missing"
+  code="$(curl "${CURL_COMMON[@]}" -c "$COOKIE_JAR" -b "$COOKIE_JAR" \
+    -H 'Content-Type: application/json' \
+    -d "$payload" \
+    -o /dev/null -w '%{http_code}' \
+    "$(base_url)/api/login")"
+  [[ "$code" == "200" ]] || return 1
+  [[ -s "$COOKIE_JAR" ]] || return 1
+}
+
+ensure_session() {
+  [[ -n "$PASS" ]] || return 1
+  if [[ -s "$COOKIE_JAR" ]]; then
+    return 0
+  fi
+  login
+}
+
+need_password() {
+  [[ -n "$PASS" ]] || fail "no password: set FRIGATE_PASSWORD or write one to $PASSWORD_FILE"
+}
+
+need_host() {
+  [[ -n "$HOST" ]] || fail "no host: set --host, FRIGATE_HOST, or write one to $HOST_FILE"
+}
+
+check_event() {
+  [[ "${1:-}" =~ ^[A-Za-z0-9._-]{1,128}$ ]] || fail "not an event id"
+}
+
+# GET/POST against Frigate. Retries once after a 401, which is the JWT
+# expiring. Body on stdout, http code on fd 3 when asked.
+api_get() {
+  local path="$1" out="${2:-/dev/stdout}"
+  ensure_session
+  local code
+  code="$(curl "${CURL_COMMON[@]}" -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
+    -w '%{http_code}' -o "$out" \
+    "$(base_url)$path")"
+  if [[ "$code" == "401" ]]; then
+    rm -f -- "$COOKIE_JAR"
+    login || fail "login failed"
+    code="$(curl "${CURL_COMMON[@]}" -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
+      -w '%{http_code}' -o "$out" \
+      "$(base_url)$path")"
+  fi
+  printf '%s' "$code"
+}
+
+valid_stream_url() {
+  [[ "$1" =~ ^rtsp://[A-Za-z0-9.:_-]+/[A-Za-z0-9._~-]+(\?[A-Za-z0-9._~=\&-]*)?$ ]] \
+    || [[ "$1" =~ ^http://127\.0\.0\.1:[0-9]{2,5}/[A-Za-z][A-Za-z0-9_-]{0,63}$ ]]
+}
+
+wait_media_proxy() {
+  local i http
+  for i in $(seq 1 20); do
+    if [[ -s "$MEDIA_STATE" ]]; then
+      http="$(jq -r '.http // empty' "$MEDIA_STATE" 2>/dev/null || true)"
+      if [[ "$http" == 127.0.0.1:[0-9]* ]]; then
+        printf '%s' "$http"
+        return 0
+      fi
+    fi
+    sleep 0.25
+  done
+  return 1
+}
+
+case "${1:-list}" in
+  list)
+    need_host
+    need_password
+    tmp="$(mktemp)"
+    code="$(api_get /api/config "$tmp")"
+    if [[ "$code" != "200" ]]; then
+      rm -f -- "$tmp"
+      fail "unreachable (http $code)"
+    fi
+    jq -c '
+      if (.cameras | type) == "object" then
+        {ok: true, cameras: [
+          .cameras | to_entries[] |
+          {id: .key, name: (.value.name // .key | gsub("_"; " ")), connected: ((.value.enabled // true) != false)}
+        ]}
+      else
+        {ok: false, error: "unexpected response"}
+      end' "$tmp" 2>/dev/null || { rm -f -- "$tmp"; fail "bad response"; }
+    rm -f -- "$tmp"
+    ;;
+
+  snapshot)
+    need_host
+    need_password
+    id="${2:-}"
+    [[ -n "$id" ]] || fail "usage: frigate snapshot <camera-id>"
+    check_id "$id"
+    private_dir "$CACHE_DIR" || fail "$CACHE_DIR is not a directory of ours"
+    out="$CACHE_DIR/$id-$(date +%s%3N).jpg"
+    code="$(api_get "/api/${id}/latest.jpg?h=480" "$out")"
+    if [[ "$code" != "200" || ! -s "$out" ]]; then
+      rm -f -- "$out"
+      fail "snapshot failed (http $code)"
+    fi
+    # shellcheck disable=SC2012
+    ls -t -- "$CACHE_DIR/$id-"*.jpg 2>/dev/null | tail -n +3 | while read -r old; do
+      rm -f -- "$old"
+    done
+    printf '%s\n' "$out"
+    ;;
+
+  capture)
+    need_host
+    need_password
+    id="${2:-}"
+    name="${3:-}"
+    event="${4:-}"
+    [[ -n "$id" ]] || fail "usage: frigate capture <camera-id> [name] [event-id]"
+    check_id "$id"
+    [[ -z "$event" ]] || check_event "$event"
+    private_dir "$ARCHIVE_DIR" || fail "$ARCHIVE_DIR is not a directory of ours"
+
+    exec 9>"$ARCHIVE_DIR/.$id.lock"
+    flock 9
+
+    now="$(date +%s)"
+    # shellcheck disable=SC2012
+    newest="$(ls -t -- "$ARCHIVE_DIR/$id-"*.jpg 2>/dev/null | head -1)"
+    if [[ -n "$newest" ]]; then
+      newest_ts="${newest##*-}"
+      newest_ts="${newest_ts%.jpg}"
+      if [[ "$newest_ts" =~ ^[0-9]+$ ]] && (( now - newest_ts < ARCHIVE_DEBOUNCE )); then
+        printf '%s\n' "$newest"
+        exit 0
+      fi
+    fi
+
+    tmp="$ARCHIVE_DIR/.$id.tmp.jpg"
+    out="$ARCHIVE_DIR/$id-$now.jpg"
+    code=""
+    if [[ -n "$event" ]]; then
+      code="$(api_get "/api/events/${event}/snapshot.jpg" "$tmp")"
+    fi
+    if [[ "$code" != "200" || ! -s "$tmp" ]]; then
+      code="$(api_get "/api/${id}/latest.jpg" "$tmp")"
+    fi
+    if [[ "$code" != "200" || ! -s "$tmp" ]]; then
+      rm -f -- "$tmp"
+      fail "capture failed (http $code)"
+    fi
+
+    if command -v magick >/dev/null 2>&1; then
+      magick "$tmp" -resize 960x -quality 82 "$out" 2>/dev/null || mv -- "$tmp" "$out"
+      rm -f -- "$tmp"
+    else
+      mv -- "$tmp" "$out"
+    fi
+
+    # shellcheck disable=SC2012
+    ls -t -- "$ARCHIVE_DIR/$id-"*.jpg 2>/dev/null | tail -n +$((ARCHIVE_KEEP + 1)) | while read -r old; do
+      rm -f -- "$old"
+    done
+
+    if [[ -n "$name" ]] && command -v notify-send >/dev/null 2>&1; then
+      notify_hints=()
+      viewer="$(viewer_command "$out")"
+      [[ -n "$VIEWER" ]] && notify_hints+=(-h "string:omarchy-exec:$viewer")
+      notify-send -t "$NOTIFY_TIMEOUT" -i "$out" -a "Frigate" \
+        "${notify_hints[@]}" -- \
+        "Detection at $name" "$(date '+%H:%M')" 2>/dev/null || true
+    fi
+
+    printf '%s\n' "$out"
+    ;;
+
+  events)
+    if [[ ! -d "$ARCHIVE_DIR" ]]; then
+      printf '{"ok":true,"events":[]}\n'
+      exit 0
+    fi
+    # Newest first. Camera id is everything before the last dash; the unix
+    # timestamp is after it. Frigate camera names may contain underscores.
+    # shellcheck disable=SC2012
+    ls -t -- "$ARCHIVE_DIR"/*.jpg 2>/dev/null | head -n "${2:-24}" | jq -R -s -c '
+      {ok: true, events: [
+        split("\n") | .[] | select(length > 0) |
+        . as $path |
+        ($path | split("/") | last | rtrimstr(".jpg")) as $stem |
+        ($stem | split("-")) as $parts |
+        {path: $path, camera: ($parts[:-1] | join("-")), ts: ($parts[-1] | tonumber)}
+      ]}'
+    ;;
+
+  stream)
+    need_host
+    id="${2:-}"
+    [[ -n "$id" ]] || fail "usage: frigate stream <camera-id>"
+    check_id "$id"
+    if [[ -n "$SOCKS_ADDR" ]]; then
+      http="$(wait_media_proxy)" || fail "socks media proxy is not running"
+      url="http://${http}/${id}"
+    else
+      url="rtsp://$(rtsp_host):${RTSP_PORT}/${id}"
+    fi
+    valid_stream_url "$url" || fail "not a stream url"
+    printf '%s\n' "$url"
+    ;;
+
+  live)
+    need_host
+    id="${2:-}"
+    [[ -n "$id" ]] || fail "usage: frigate live <camera-id>"
+    check_id "$id"
+    if [[ -n "$SOCKS_ADDR" ]]; then
+      http="$(wait_media_proxy)" || fail "socks media proxy is not running"
+      url="http://${http}/${id}"
+    else
+      url="rtsp://$(rtsp_host):${RTSP_PORT}/${id}"
+    fi
+    valid_stream_url "$url" || fail "not a stream url"
+    exec mpv --title="Frigate camera" \
+      --rtsp-transport=tcp \
+      --profile=low-latency --no-terminal -- "$url"
+    ;;
+
+  open)
+    need_host
+    id="${2:-}"
+    url="${3:-}"
+    if [[ -z "$url" ]]; then
+      url="$(base_url)/review"
+      if [[ -n "$id" ]]; then
+        check_id "$id"
+        url="$(base_url)/review?camera=${id}"
+      fi
+    fi
+    if [[ -n "$SOCKS_ADDR" ]] && command -v chromium >/dev/null 2>&1; then
+      exec chromium --proxy-server="socks5://${SOCKS_ADDR}" \
+        --host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1" \
+        -- "$url"
+    fi
+    if command -v omarchy-launch-browser >/dev/null 2>&1; then
+      exec omarchy-launch-browser "$url"
+    fi
+    exec xdg-open "$url"
+    ;;
+
+  media-proxy)
+    [[ -n "$SOCKS_ADDR" ]] || fail "media-proxy needs a socks5 --proxy"
+    need_host
+    command -v python3 >/dev/null 2>&1 || fail "python3 missing"
+    command -v ffmpeg >/dev/null 2>&1 || fail "ffmpeg missing"
+    private_dir "$CACHE_DIR" || fail "$CACHE_DIR is not a directory of ours"
+    exec python3 "$HERE/media-proxy.py" \
+      --socks "$SOCKS_ADDR" \
+      --dest "$(rtsp_host):${RTSP_PORT}" \
+      --state "$MEDIA_STATE" \
+      --lock "$CACHE_DIR/media-proxy.lock"
+    ;;
+
+  watch)
+    # Frigate's MQTT is optional and often off. Poll /api/events and print
+    # one JSON object per new detection. The first page is swallowed so a
+    # laptop waking up does not light the bar for everything that happened
+    # while it was closed. Keep running without a password so the widget
+    # picks one up after the file appears, without a shell restart.
+    #
+    # One poller per machine: extra bar instances (one per monitor) follow
+    # the leader's NDJSON so we do not double-notify or fight over cookies.
+    private_dir "$CACHE_DIR" || fail "$CACHE_DIR is not a directory of ours"
+    exec 8>"$CACHE_DIR/watch.lock"
+    if ! flock -n 8; then
+      while [[ ! -f "$CACHE_DIR/watch.ndjson" ]]; do sleep 0.2; done
+      exec tail -n 0 -F "$CACHE_DIR/watch.ndjson"
+    fi
+    seen_file="$CACHE_DIR/seen-events"
+    ndjson="$CACHE_DIR/watch.ndjson"
+    : > "$seen_file"
+    : > "$ndjson"
+    emit() {
+      printf '%s\n' "$1" | tee -a "$ndjson"
+    }
+    seeded=0
+    while true; do
+      [[ -n "$HOST" ]] || HOST="$(read_first_line "$HOST_FILE" || true)"
+      PASS="$(password)"
+      USER_NAME="$(username)"
+      tmp="$(mktemp)"
+      code="$(api_get '/api/events?limit=25' "$tmp" 2>/dev/null || true)"
+      if [[ "$code" == "200" ]]; then
+        if [[ "$seeded" -eq 0 ]]; then
+          jq -r '.[].id // empty' "$tmp" 2>/dev/null > "$seen_file" || true
+          emit '{"type":"connected"}'
+          seeded=1
+        else
+          while IFS= read -r line || [[ -n "$line" ]]; do
+            [[ -n "$line" ]] && emit "$line"
+          done < <(jq -c --rawfile seen "$seen_file" '
+            ( $seen | split("\n") | map(select(length>0)) ) as $have |
+            .[] | select(.id != null) | select(($have | index(.id)) | not) |
+            {type: "motion", camera, kind: (.label // "object"), id}
+          ' "$tmp" 2>/dev/null || true)
+          jq -r '.[].id // empty' "$tmp" 2>/dev/null | cat - "$seen_file" \
+            | awk 'NF && !a[$0]++' | head -n 200 > "$seen_file.next" || true
+          mv -f -- "$seen_file.next" "$seen_file"
+        fi
+      fi
+      rm -f -- "$tmp"
+      sleep 2
+    done
+    ;;
+
+  *)
+    fail "unknown command: $1"
+    ;;
+esac
