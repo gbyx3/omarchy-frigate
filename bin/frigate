@@ -17,6 +17,8 @@
 #   --rtsp-port <port>   go2rtc RTSP port        (default 8554)
 #   --archive-keep <n>   frames kept per camera  (default 60)
 #   --proxy <url>        SOCKS5 or HTTP proxy    (optional; also ALL_PROXY)
+#   --verify-ssl <bool>  TLS certificate check   (default true)
+#   --no-verify-ssl      same as --verify-ssl false (curl -k on https)
 #   --viewer <command>   opens the frame when the notification is clicked
 #                        (default "xdg-open {path}")
 #
@@ -39,6 +41,15 @@ ARCHIVE_KEEP="${FRIGATE_ARCHIVE_KEEP:-60}"
 PROXY="${FRIGATE_PROXY:-}"
 VIEWER_DEFAULT='xdg-open {path}'
 VIEWER="${FRIGATE_VIEWER-$VIEWER_DEFAULT}"
+CLI_VERIFY=""
+
+is_true() {
+  case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes|on) return 0 ;;
+    0|false|no|off) return 1 ;;
+    *) return 0 ;;
+  esac
+}
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -46,6 +57,11 @@ while [[ $# -gt 0 ]]; do
     --rtsp-port)    RTSP_PORT="${2:-}"; shift 2 ;;
     --archive-keep) ARCHIVE_KEEP="${2:-}"; shift 2 ;;
     --proxy)        PROXY="${2:-}"; shift 2 ;;
+    --verify-ssl)
+      if is_true "${2:-}"; then CLI_VERIFY=1; else CLI_VERIFY=0; fi
+      shift 2
+      ;;
+    --no-verify-ssl) CLI_VERIFY=0; shift ;;
     --viewer)       VIEWER="${2:-}"; shift 2 ;;
     --) shift; break ;;
     *) break ;;
@@ -62,6 +78,7 @@ PASSWORD_FILE="${FRIGATE_PASSWORD_FILE:-$CONF_DIR/password}"
 USER_FILE="${FRIGATE_USER_FILE:-$CONF_DIR/user}"
 PROXY_FILE="${FRIGATE_PROXY_FILE:-$CONF_DIR/proxy}"
 HOST_FILE="${FRIGATE_HOST_FILE:-$CONF_DIR/host}"
+VERIFY_SSL_FILE="${FRIGATE_VERIFY_SSL_FILE:-$CONF_DIR/verify_ssl}"
 COOKIE_JAR="$CACHE_DIR/cookies"
 MEDIA_STATE="$CACHE_DIR/media-proxy.json"
 ARCHIVE_DEBOUNCE=15
@@ -87,6 +104,21 @@ if [[ -z "$PROXY" ]]; then
 fi
 if [[ -z "$PROXY" ]]; then
   PROXY="${ALL_PROXY:-${all_proxy:-${SOCKS_PROXY:-${socks_proxy:-}}}}"
+fi
+
+# TLS verification defaults on. ~/.config/frigate/verify_ssl, then
+# FRIGATE_VERIFY_SSL, then --verify-ssl / --no-verify-ssl. Only https
+# URLs ever get curl -k.
+VERIFY_SSL=1
+verify_line="$(read_first_line "$VERIFY_SSL_FILE" || true)"
+if [[ -n "$verify_line" ]]; then
+  if is_true "$verify_line"; then VERIFY_SSL=1; else VERIFY_SSL=0; fi
+fi
+if [[ -n "${FRIGATE_VERIFY_SSL:-}" ]]; then
+  if is_true "$FRIGATE_VERIFY_SSL"; then VERIFY_SSL=1; else VERIFY_SSL=0; fi
+fi
+if [[ -n "$CLI_VERIFY" ]]; then
+  VERIFY_SSL="$CLI_VERIFY"
 fi
 
 # SOCKS_ADDR is host:port for the local SOCKS5 relay. Empty when the proxy
@@ -151,7 +183,9 @@ rtsp_host() {
 }
 
 CURL_COMMON=(-s --connect-timeout 8 --max-time "$TIMEOUT" "${PROXY_ARGS[@]}")
-[[ "$(base_url)" == https://* ]] && CURL_COMMON+=(-k)
+if [[ "$(base_url)" == https://* && "$VERIFY_SSL" != 1 ]]; then
+  CURL_COMMON+=(-k)
+fi
 
 viewer_command() {
   local quoted

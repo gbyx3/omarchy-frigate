@@ -31,6 +31,7 @@
       "archiveKeep": 60,
       "rtspPort": 8554,
       "proxy": "",
+      "verifySsl": true,
       "eventsUrl": "http://{host}/review"
     },
     "schema": [
@@ -128,6 +129,13 @@
         "label": "HTTP/SOCKS proxy",
         "defaultValue": "",
         "description": "SOCKS5 proxy for the API, snapshots, detections and live video, e.g. socks5h://127.0.0.1:1080. Live view is remuxed locally so Qt never has to speak SOCKS. HTTP proxies cover stills only. Or write it to ~/.config/frigate/proxy."
+      },
+      {
+        "key": "verifySsl",
+        "type": "boolean",
+        "label": "Verify TLS certificates",
+        "defaultValue": true,
+        "description": "When Frigate is reached over https, check the certificate. Turn this off only for a self-signed UI (curl -k). Default is on. You can also write false to ~/.config/frigate/verify_ssl."
       },
       {
         "key": "eventsUrl",

@@ -51,6 +51,7 @@ in `~/.config/frigate/` (mode 600):
 | `password` | Frigate UI password |
 | `user` | optional, defaults to `admin` |
 | `proxy` | optional SOCKS5 URL, e.g. `socks5h://127.0.0.1:1080` |
+| `verify_ssl` | optional, default on. `false` / `0` / `no` skips TLS checks on https (curl `-k`) |
 
 ```bash
 mkdir -p ~/.config/frigate
@@ -59,8 +60,9 @@ mkdir -p ~/.config/frigate
 ```
 
 The first non-comment line of each file is used. Environment variables
-`FRIGATE_HOST`, `FRIGATE_PASSWORD`, `FRIGATE_USER`, `FRIGATE_PROXY` override
-the files. The widget's `shell.json` settings override those when set.
+`FRIGATE_HOST`, `FRIGATE_PASSWORD`, `FRIGATE_USER`, `FRIGATE_PROXY`,
+`FRIGATE_VERIFY_SSL` override the files. The widget's `shell.json` settings
+override those when set.
 
 Use a Frigate **viewer** account if you can. The widget only lists cameras,
 pulls stills, and reads go2rtc stream names.
@@ -83,6 +85,7 @@ in `~/.config/omarchy/shell.json`:
 | `archiveKeep` | `60` | Frames kept per camera. |
 | `rtspPort` | `8554` | go2rtc's plain RTSP port on the Frigate host. |
 | `proxy` | *(file / env)* | SOCKS5 proxy. A host:port with no scheme is treated as SOCKS5. HTTP proxies cover stills only. |
+| `verifySsl` | `true` | Verify TLS certificates when Frigate is https. Set `false` only for a self-signed UI. |
 | `eventsUrl` | `http://{host}/review` | Where clicking a picture takes you. |
 
 `alertCameras` is worth setting. A camera aimed at a room you sit in reports
@@ -144,7 +147,7 @@ cd ~/.config/omarchy/plugins/gbyx3.frigate
 ./bin/frigate watch                 # detections as NDJSON, until killed
 ```
 
-`--host`, `--rtsp-port`, `--proxy` and `--archive-keep` go before the command.
+`--host`, `--rtsp-port`, `--proxy`, `--verify-ssl` / `--no-verify-ssl` and `--archive-keep` go before the command.
 
 To exercise the icon without waiting for a detection:
 

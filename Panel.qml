@@ -93,6 +93,13 @@ Panel {
   property bool mediaProxyReady: false
   property int mediaProxyBackoff: 2000
 
+  readonly property bool verifySsl: {
+    var v = setting("verifySsl", true)
+    if (v === false || v === 0 || String(v).toLowerCase() === "false")
+      return false
+    return true
+  }
+
   function cmd(args) {
     var c = [root.script,
              "--rtsp-port", String(root.rtspPort),
@@ -102,6 +109,8 @@ Panel {
       c = c.concat(["--host", root.host])
     if (root.proxy !== "")
       c = c.concat(["--proxy", root.proxy])
+    if (!root.verifySsl)
+      c = c.concat(["--no-verify-ssl"])
     return c.concat(args)
   }
 
