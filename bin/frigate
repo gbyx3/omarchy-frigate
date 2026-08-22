@@ -545,6 +545,7 @@ case "${1:-list}" in
       printf '%s\n' "$1" | tee -a "$ndjson"
     }
     seeded=0
+    fails=0
     while true; do
       [[ -n "$HOST" ]] || HOST="$(read_first_line "$HOST_FILE" || true)"
       PASS="$(password)"
@@ -552,6 +553,7 @@ case "${1:-list}" in
       tmp="$(mktemp)"
       code="$(api_get '/api/events?limit=25' "$tmp" 2>/dev/null || true)"
       if [[ "$code" == "200" ]]; then
+        fails=0
         if [[ "$seeded" -eq 0 ]]; then
           jq -r '.[].id // empty' "$tmp" 2>/dev/null > "$seen_file" || true
           emit '{"type":"connected"}'
@@ -567,6 +569,12 @@ case "${1:-list}" in
           jq -r '.[].id // empty' "$tmp" 2>/dev/null | cat - "$seen_file" \
             | awk 'NF && !a[$0]++' | head -n 200 > "$seen_file.next" || true
           mv -f -- "$seen_file.next" "$seen_file"
+        fi
+      else
+        fails=$((fails + 1))
+        if [[ "$fails" -ge 3 ]]; then
+          seeded=0
+          rm -f -- "$COOKIE_JAR"
         fi
       fi
       rm -f -- "$tmp"

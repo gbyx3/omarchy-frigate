@@ -120,12 +120,16 @@ four show up under the panel; clicking one puts it in the large view.
 Stills, detections and login go through the proxy with curl. Live video
 cannot: Qt Multimedia will not speak SOCKS, and it will not be told to carry
 RTSP over TCP. So with a SOCKS5 proxy the widget starts `bin/frigate
-media-proxy`, which:
+media-proxy` only while the panel is open, which:
 
 1. Listens on `127.0.0.1` and SOCKS5-CONNECTs each RTSP TCP session to
    go2rtc (`:8554`).
 2. Serves `http://127.0.0.1:<port>/<camera>` as MPEG-TS, remuxed by ffmpeg,
    which is what the panel actually plays.
+
+Closing the panel stops the proxy and the player. A splice that goes quiet
+for 20s (a dead SSH `-D` after sleep) is dropped so the tunnel can exit
+and bind again.
 
 Opening Frigate from the panel uses Chromium's `--proxy-server` when a SOCKS
 proxy is configured, so the review page works the same way as stills.
