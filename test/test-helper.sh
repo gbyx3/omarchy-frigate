@@ -111,5 +111,24 @@ check_k "--verify-ssl true overrides env" 0
 run_list FRIGATE_HOST=http://127.0.0.1:8971 -- --no-verify-ssl
 check_k "http never gets -k" 0
 
+python3 -m py_compile "$ROOT/bin/media-proxy.py"
+pass=$((pass + 1))
+
+python3 - "$ROOT/bin/media-proxy.py" <<'PY'
+import importlib.util, socket, sys, time
+spec = importlib.util.spec_from_file_location("media_proxy", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+a, b = socket.socketpair()
+c, d = socket.socketpair()
+start = time.monotonic()
+mod.pipe(a, c, idle=0.2)
+elapsed = time.monotonic() - start
+a.close(); b.close(); c.close(); d.close()
+if not (0.15 <= elapsed < 2.0):
+    raise SystemExit(f"idle pipe took {elapsed:.3f}s")
+PY
+pass=$((pass + 1))
+
 printf '%s passed, %s failed\n' "$pass" "$failn"
 exit "$failn"

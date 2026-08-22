@@ -217,7 +217,7 @@ Panel {
 
   Process {
     id: mediaProxy
-    running: root.socksProxy
+    running: root.socksProxy && root.opened
     command: root.cmd(["media-proxy"])
     stdout: SplitParser {
       onRead: function(line) {
@@ -235,7 +235,8 @@ Panel {
     }
     onExited: {
       root.mediaProxyReady = false
-      if (root.socksProxy) {
+      root.streams = ({})
+      if (root.socksProxy && root.opened) {
         mediaProxyRestart.interval = root.mediaProxyBackoff
         mediaProxyRestart.start()
         root.mediaProxyBackoff = Math.min(root.mediaProxyBackoff * 2, 60000)
@@ -245,7 +246,7 @@ Panel {
 
   Timer {
     id: mediaProxyRestart
-    onTriggered: if (root.socksProxy && !mediaProxy.running) mediaProxy.running = true
+    onTriggered: if (root.socksProxy && root.opened && !mediaProxy.running) mediaProxy.running = true
   }
 
   implicitWidth: button.implicitWidth + (hasAlert ? label.implicitWidth + Style.space(6) : 0)
@@ -394,6 +395,7 @@ Panel {
       root.refreshEvents()
     } else {
       root.reviewPath = ""
+      player.stop()
     }
   }
 
@@ -656,7 +658,7 @@ Panel {
           id: player
           videoOutput: video
           source: root.opened && !root.reviewing ? root.selectedStream : ""
-          onSourceChanged: if (source != "") play()
+          onSourceChanged: if (source != "") play(); else stop()
           onErrorOccurred: function(err, str) {
             console.log("gbyx3.frigate: stream error", err, str)
           }

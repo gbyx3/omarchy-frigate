@@ -28,11 +28,33 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CAM_ID = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
+KEEPALIVE_IDLE = 10
+KEEPALIVE_INTVL = 3
+KEEPALIVE_CNT = 3
+STREAM_IDLE = 20.0
+ffmpeg_procs: set[subprocess.Popen] = set()
+ffmpeg_lock = threading.Lock()
+
+
+def tune_socket(s: socket.socket) -> None:
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    try:
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, KEEPALIVE_IDLE)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, KEEPALIVE_INTVL)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, KEEPALIVE_CNT)
+    except OSError:
+        pass
+    if hasattr(socket, "TCP_USER_TIMEOUT"):
+        try:
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, 20000)
+        except OSError:
+            pass
 
 
 def socks5_connect(proxy_host: str, proxy_port: int, dest_host: str, dest_port: int,
-                   timeout: float = 15.0) -> socket.socket:
+                    timeout: float = 15.0) -> socket.socket:
     s = socket.create_connection((proxy_host, proxy_port), timeout=timeout)
+    tune_socket(s)
     s.sendall(b"\x05\x01\x00")
     hello = s.recv(2)
     if hello != b"\x05\x00":
@@ -70,25 +92,31 @@ def socks5_connect(proxy_host: str, proxy_port: int, dest_host: str, dest_port: 
     return s
 
 
-def pipe(src: socket.socket, dst: socket.socket) -> None:
+def pipe(src: socket.socket, dst: socket.socket, idle: float | None = None) -> None:
+    if idle is not None:
+        src.settimeout(idle)
     try:
         while True:
-            data = src.recv(65536)
+            try:
+                data = src.recv(65536)
+            except TimeoutError:
+                break
             if not data:
                 break
             dst.sendall(data)
     except OSError:
         pass
     finally:
-        try:
-            dst.shutdown(socket.SHUT_WR)
-        except OSError:
-            pass
+        for sock, how in ((dst, socket.SHUT_WR), (src, socket.SHUT_RD)):
+            try:
+                sock.shutdown(how)
+            except OSError:
+                pass
 
 
 def splice(a: socket.socket, b: socket.socket) -> None:
     t1 = threading.Thread(target=pipe, args=(a, b), daemon=True)
-    t2 = threading.Thread(target=pipe, args=(b, a), daemon=True)
+    t2 = threading.Thread(target=pipe, args=(b, a), kwargs={"idle": STREAM_IDLE}, daemon=True)
     t1.start()
     t2.start()
     t1.join()
@@ -137,6 +165,7 @@ class RtspForward(threading.Thread):
     def _one(self, client: socket.socket) -> None:
         remote = None
         try:
+            tune_socket(client)
             remote = socks5_connect(self.proxy[0], self.proxy[1], self.dest[0], self.dest[1])
             splice(client, remote)
         except OSError:
@@ -180,6 +209,8 @@ def make_http_handler(rtsp_port: int):
             except OSError:
                 self.send_error(500, "ffmpeg missing")
                 return
+            with ffmpeg_lock:
+                ffmpeg_procs.add(proc)
             self.send_response(200)
             self.send_header("Content-Type", "video/mp2t")
             self.send_header("Cache-Control", "no-cache, no-store")
@@ -201,6 +232,8 @@ def make_http_handler(rtsp_port: int):
                     proc.wait(timeout=2)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+                with ffmpeg_lock:
+                    ffmpeg_procs.discard(proc)
 
         def do_HEAD(self) -> None:
             camera = self.path.split("?", 1)[0].strip("/")
@@ -261,6 +294,14 @@ def main() -> int:
     print(json.dumps(state), flush=True)
 
     def _stop(*_args) -> None:
+        with ffmpeg_lock:
+            kids = list(ffmpeg_procs)
+            ffmpeg_procs.clear()
+        for proc in kids:
+            try:
+                proc.kill()
+            except OSError:
+                pass
         try:
             os.unlink(args.state)
         except OSError:
