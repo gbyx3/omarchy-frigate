@@ -28,6 +28,16 @@ check() {
   fi
 }
 
+check_exact() {
+  local name="$1" got="$2" want="$3"
+  if [[ "$got" == "$want" ]]; then
+    pass=$((pass + 1))
+  else
+    failn=$((failn + 1))
+    printf 'FAIL %s\n  want: %s\n  got:  %s\n' "$name" "$want" "$got" >&2
+  fi
+}
+
 check_k() {
   local name="$1" want_k="$2"
   local args=""
@@ -110,6 +120,34 @@ check_k "--verify-ssl true overrides env" 0
 
 run_list FRIGATE_HOST=http://127.0.0.1:8971 -- --no-verify-ssl
 check_k "http never gets -k" 0
+
+cat >"$cfg/bin/omarchy-launch-browser" <<EOF
+#!/bin/bash
+printf '%s\n' "\$1" >"$cfg/open.url"
+EOF
+chmod +x "$cfg/bin/omarchy-launch-browser"
+
+run_open() {
+  rm -f -- "$cfg/open.url"
+  PATH="$cfg/bin:$PATH" "${base[@]}" FRIGATE_HOST="$1" \
+    "$BIN" open "" "${2:-}" >/dev/null 2>&1 || true
+  cat "$cfg/open.url" 2>/dev/null || true
+}
+
+# These need exact matches: a doubled scheme still *contains* the wanted URL.
+out="$(run_open "127.0.0.1:8971")"
+check_exact "open builds http url from bare host" "$out" "http://127.0.0.1:8971/review"
+
+out="$(run_open "https://127.0.0.1:8971")"
+check_exact "open keeps https from schemed host" "$out" "https://127.0.0.1:8971/review"
+
+out="$(run_open "127.0.0.1:8971" "http://https://127.0.0.1:8971/review")"
+check_exact "open collapses http://https:// double scheme" "$out" \
+  "https://127.0.0.1:8971/review"
+
+out="$(run_open "127.0.0.1:8971" "http://http://127.0.0.1:8971/review")"
+check_exact "open collapses http://http:// double scheme" "$out" \
+  "http://127.0.0.1:8971/review"
 
 python3 -m py_compile "$ROOT/bin/media-proxy.py"
 pass=$((pass + 1))

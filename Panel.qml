@@ -553,7 +553,15 @@ Panel {
   }
 
   function openFrigate(id) {
-    var url = eventsUrl.replace("{host}", host).replace("{camera}", id || "")
+    // eventsUrl's default hard-codes http://, but the host setting may carry
+    // its own scheme (the manifest allows it). Let the host's scheme win so
+    // we never produce http://https://host/review, matching base_url() in
+    // bin/frigate.
+    var h = String(host).replace(/\/+$/, "")
+    var template = /^https?:\/\//.test(h)
+      ? eventsUrl.replace(/^https?:\/\/(?=\{host\})/, "")
+      : eventsUrl
+    var url = template.replace("{host}", h).replace("{camera}", id || "")
     browserProc.command = root.cmd(["open", id || "", url])
     browserProc.running = true
     root.close()
