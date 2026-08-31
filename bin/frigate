@@ -491,6 +491,13 @@ case "${1:-list}" in
     need_host
     id="${2:-}"
     url="${3:-}"
+    # A caller may build this URL from a template that hard-codes a scheme; if
+    # the configured host already carried one, collapse the doubled scheme so
+    # the browser is not handed http://https://host/review.
+    case "$url" in
+      http://http://*|http://https://*) url="${url#http://}" ;;
+      https://http://*|https://https://*) url="${url#https://}" ;;
+    esac
     if [[ -z "$url" ]]; then
       url="$(base_url)/review"
       if [[ -n "$id" ]]; then
