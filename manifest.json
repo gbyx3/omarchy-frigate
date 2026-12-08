@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "gbyx3.frigate",
   "name": "Frigate",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "Gustav Alerby",
   "description": "Frigate cameras: one icon in the bar, the pictures in a panel",
   "homepage": "https://github.com/gbyx3/omarchy-frigate",

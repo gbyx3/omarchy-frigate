@@ -3,6 +3,7 @@ import QtMultimedia
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // Frigate cameras: one icon in the bar, the pictures in the panel.
@@ -114,7 +115,7 @@ Panel {
     return c.concat(args)
   }
 
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
   readonly property int panelWidth: setting("panelWidth", 800)
@@ -249,13 +250,30 @@ Panel {
     onTriggered: if (root.socksProxy && root.opened && !mediaProxy.running) mediaProxy.running = true
   }
 
-  implicitWidth: button.implicitWidth + (hasAlert ? label.implicitWidth + Style.space(6) : 0)
+  // Bar geometry. Panel, unlike BarWidget, does not define these, and the
+  // host only injects fixedEdge into a widget that declares it.
+  property string fixedEdge: "center"
+  readonly property bool vertical: bar ? bar.vertical : false
+  readonly property int barSize: bar ? bar.barSize : Style.bar.sizeHorizontal
+
+  // On a left/right bar there is no room for the camera name beside the icon,
+  // so the widget falls back to the icon alone (lit, with the name in the
+  // tooltip), as the built-in widgets do.
+  readonly property bool showLabel: hasAlert && !vertical
+  // In a section whose end stays put, the name opens before the icon so the
+  // icon itself does not move when a detection starts or ends.
+  readonly property bool labelFirst: fixedEdge === "end"
+
+  implicitWidth: vertical
+    ? barSize
+    : button.implicitWidth + (showLabel ? label.implicitWidth + Style.space(6) : 0)
   implicitHeight: button.implicitHeight
 
   readonly property bool hasAlert: motionId !== "" && motionCamera !== null
 
   Behavior on implicitWidth {
-    NumberAnimation { duration: 180; easing.type: Easing.OutCubic }
+    enabled: !root.vertical
+    NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic }
   }
 
   function parseHelperJson(text) {
@@ -561,7 +579,8 @@ Panel {
 
   BarIconButton {
     id: button
-    anchors.left: parent.left
+    anchors.left: root.vertical || !root.labelFirst ? parent.left : undefined
+    anchors.right: root.vertical || root.labelFirst ? parent.right : undefined
     anchors.top: parent.top
     anchors.bottom: parent.bottom
     bar: root.bar
@@ -587,14 +606,16 @@ Panel {
   Text {
     id: label
     textFormat: Text.PlainText
-    anchors.left: button.right
+    anchors.left: root.labelFirst ? undefined : button.right
     anchors.leftMargin: Style.space(2)
+    anchors.right: root.labelFirst ? button.left : undefined
+    anchors.rightMargin: Style.space(2)
     anchors.verticalCenter: parent.verticalCenter
-    visible: root.hasAlert
+    visible: root.showLabel
     text: root.hasAlert ? root.motionCamera.name : ""
     font.family: root.fontFamily
     font.pixelSize: Style.font.bodySmall
-    color: root.bar ? root.bar.urgent : Color.urgent
+    color: root.bar ? root.bar.urgent : Commons.Color.urgent
 
     MouseArea {
       anchors.fill: parent
